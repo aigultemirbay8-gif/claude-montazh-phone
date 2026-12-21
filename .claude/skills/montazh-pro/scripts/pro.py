@@ -150,6 +150,9 @@ def luminance(hexc):
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
+EMOJI_FONT = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"
+
+
 def ease(x):
     x = min(1.0, max(0.0, x))
     return x * x * (3 - 2 * x)
@@ -1183,6 +1186,7 @@ class Painter:
         for el in self.e.get("elements", []):
             if el["kind"] == "plate" and el.get("_y") is not None and el["s"] - 0.05 <= t <= el["e"] + 0.3:
                 self.draw_plate(img, el, t)
+        self.draw_reacts(img, t)
         self.draw_subs(img, t)
         if self.e.get("progress", True) and self.sp0 <= t <= self.sp1:
             k = (t - self.sp0) / max(0.1, self.sp1 - self.sp0)
@@ -1347,6 +1351,73 @@ class Painter:
                            (255, 255, 255), al, shadow=True)
         self.blend(img, layer, x, y)
 
+    # ---------- эмодзи-реакции: всплывают, подпрыгивают, уплывают вверх
+    def emoji_img(self, ch):
+        from PIL import Image, ImageDraw, ImageFont, ImageFilter
+        if not hasattr(self, "_emo"):
+            self._emo = {}
+        if ch not in self._emo:
+            f = ImageFont.truetype(EMOJI_FONT, 109)
+            im = Image.new("RGBA", (180, 180), (0, 0, 0, 0))
+            ImageDraw.Draw(im).text((90, 90), ch, font=f, embedded_color=True, anchor="mm")
+            im = im.crop(im.getbbox())
+            pad = 24
+            big = Image.new("RGBA", (im.width + 2 * pad, im.height + 2 * pad), (0, 0, 0, 0))
+            sh = Image.new("RGBA", big.size, (0, 0, 0, 0))
+            a = im.split()[3].point(lambda v: int(v * 0.45))
+            sh.paste(Image.new("RGBA", im.size, (0, 0, 0, 255)), (pad, pad + 8), a)
+            sh = sh.filter(ImageFilter.GaussianBlur(9))
+            big = Image.alpha_composite(sh, big)
+            big.alpha_composite(im, (pad, pad))
+            self._emo[ch] = big
+        return self._emo[ch]
+
+    def draw_one_emoji(self, img, ch, cx, cy, size, rot, al):
+        from PIL import Image
+        if al <= 0.01 or size < 8:
+            return
+        base = self.emoji_img(ch)
+        k = size / 109.0
+        im = base.resize((max(1, int(base.width * k)), max(1, int(base.height * k))), Image.LANCZOS)
+        if abs(rot) > 0.3:
+            im = im.rotate(rot, resample=Image.BICUBIC, expand=True)
+        if al < 0.999:
+            r, g, b, a = im.split()
+            im = Image.merge("RGBA", (r, g, b, a.point(lambda v: int(v * al))))
+        self.blend(img, im, cx - im.width / 2, cy - im.height / 2)
+
+    def draw_reacts(self, img, t):
+        import math
+        for r in self.e.get("reactions", []):
+            dur = r.get("d", 1.9)
+            u = t - r["t"]
+            if u < 0 or u > dur:
+                continue
+            size0 = r.get("size", 150)
+            # пружинка: 0 → 1.18 → 0.95 → 1
+            if u < 0.18:
+                sc = 1.18 * ease_out(u / 0.18)
+            elif u < 0.34:
+                sc = 1.18 - 0.23 * ease((u - 0.18) / 0.16)
+            elif u < 0.48:
+                sc = 0.95 + 0.05 * ease((u - 0.34) / 0.14)
+            else:
+                sc = 1.0
+            rise = r.get("rise", 110) * ease(u / dur)
+            rot = 9 * math.sin(u * 7.5) * (1 - u / dur)
+            al = 1.0 - ease((u - (dur - 0.4)) / 0.4)
+            self.draw_one_emoji(img, r["emoji"], r["x"], r["y"] - rise, size0 * sc, rot, al)
+            # мелкие копии-спутники (как в лайв-реакциях)
+            for j, (dx, dt, ks) in enumerate(((-70, 0.22, 0.45), (78, 0.4, 0.38))[: r.get("trail", 2)]):
+                v = u - dt
+                if v <= 0:
+                    continue
+                d2 = dur - dt
+                a2 = min(1.0, v / 0.15) * (1.0 - ease((v - (d2 - 0.45)) / 0.45)) * 0.9
+                x2 = r["x"] + dx + 14 * math.sin(v * 6 + j)
+                y2 = r["y"] - 30 - 230 * ease_out(v / d2)
+                self.draw_one_emoji(img, r.get("small", r["emoji"]), x2, y2, size0 * ks, 0, a2)
+
     # ---------- текст за головой
     def draw_behind(self, img, el, t):
         k_in = ease_out((t - el["s"]) / 0.35)
@@ -1442,6 +1513,8 @@ def sfx_track(edit, probe, path):
         if el.get("_y") is None:
             continue
         events.append(("whoosh" if el["kind"] == "behind" else "soft", el["s"] - (0.18 if el["kind"] == "behind" else 0.05)))
+    for r in edit.get("reactions", []):
+        events.append(("pop", r["t"] + 0.02))
     for kind, t in events:
         i = int(max(0, t) * sr)
         s = snd[kind] * gain[kind]
@@ -1506,7 +1579,9 @@ def cmd_sketches(a):
         acc = next((it for it in c["items"] if it["a"] and not it.get("inline")), None)
         cand.append((min(c["end"] - 0.06, (acc["s"] + 0.3) if acc else c["items"][-1]["s"] + 0.3),
                      "акцент" if acc else "фраза %d" % (i + 1)))
-    n_el = len([e for e in edit.get("elements", []) if e.get("_y") is not None])
+    for r in edit.get("reactions", []):
+        cand.append((r["t"] + 0.4, "реакция"))
+    n_el = len([e for e in edit.get("elements", []) if e.get("_y") is not None]) + len(edit.get("reactions", []))
     els, accs, rest = cand[:n_el], [x for x in cand[n_el:] if x[1] == "акцент"], [x for x in cand[n_el:] if x[1] != "акцент"]
     pick, used = [], []
 
